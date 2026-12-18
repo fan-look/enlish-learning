@@ -13,31 +13,39 @@
 
 需要 Node 22+。
 
-\`\`\`bash
+```bash
 npm install
 npm run build
 npm start          # http://localhost:8787
-\`\`\`
+```
 
-### 接真实模型（推荐）
+### 两种模型来源（都支持，界面里随时切）
 
-批改和「对答案」走任意 OpenAI 兼容接口（默认 DeepSeek）：
+点右上角的「演示模式 / 模型已连接」打开 **模型设置**，三选一：
 
-\`\`\`bash
-export DEEPSEEK_API_KEY=sk-...        # 或 LLM_API_KEY
+1. **本地 token（套餐）** —— 直接填套餐给的 Base URL、模型名、Token；协议支持 **OpenAI 兼容**（/chat/completions）和 **Anthropic 兼容**（/v1/messages）。点「测试连接」→「保存并应用」立即生效，不用重启。配置存在 data/settings.json（已 gitignore，不会提交，界面不回显 token）。
+2. **项目 key（环境变量）** —— DEEPSEEK_API_KEY 或 LLM_API_KEY（可选 LLM_BASE_URL、LLM_MODEL）。
+3. **自动**（默认）—— 本地 token 配了就用它，否则用环境变量。
+
+两种都没配也能跑：**演示模式** —— 流程全通，但批改只是字数 + 礼貌用语的规则检查，页面会明确标出。
+
+```bash
+# 项目 key 模式示例
+export DEEPSEEK_API_KEY=sk-...
 export LLM_BASE_URL=https://api.deepseek.com/v1   # 可选
 export LLM_MODEL=deepseek-chat                     # 可选
 npm start
-\`\`\`
+```
 
-**不配置 key 也能跑**：后端进入「演示模式」——流程全通，但批改只是字数 + 礼貌用语的规则检查，页面会明确标出。
+> 本地 token 模式（套餐）：打开 http://localhost:8787 → 右上角「演示模式」→ 选「本地 token（套餐）」→ 填协议 / 模型名 / Base URL / Token → 测试连接 → 保存并应用。
+> 没套餐时想验证这条链路，可用假模型：`node scripts/mock-llm.mjs` 监听 9999（同时支持两种协议），Base URL 填 http://localhost:9999/v1，Token 随便填。
 
 开发模式（热更新，前端 5173 代理到后端 8787）：
 
-\`\`\`bash
+```bash
 npm run server   # 终端 1
 npm run web      # 终端 2
-\`\`\`
+```
 
 ## 七天行程
 
@@ -61,29 +69,31 @@ npm run web      # 终端 2
 
 ## 项目结构
 
-\`\`\`text
+```text
 server/
   content.js    # 七天场景内容（材料、术语标注、场景句、写作任务、表达）
-  llm.js        # OpenAI 兼容客户端（JSON 模式）
+  llm.js        # 模型接入：本地 token（套餐）/ 项目 key；OpenAI + Anthropic 协议
   store.js      # 本地数据层 data/state.json，结构按多用户预留
-  index.js      # Express：状态、发现、批改、完成、复习
+  index.js      # Express：状态、发现、批改、完成、复习、模型设置
 src/
-  App.vue               # 顶栏 + 四个视图切换
+  App.vue               # 顶栏 + 四个视图切换 + 模型设置入口
   components/
     HomeView.vue        # 行程 + 进度
     LessonView.vue      # 复习 → 读 → 抓表达 → 写 → 批改
     MaterialCard.vue    # 材料渲染（邮件/短信/菜单/条款/账单/纸张）+ 点词查义
     BankView.vue        # 表达本
     ProfileView.vue     # 学习者档案
+    SettingsModal.vue   # 模型设置：来源切换 / 测试连接 / 保存
   style.css
 data/state.json         # 运行时生成（已 gitignore）
-\`\`\`
+data/settings.json      # 本地 token 配置（已 gitignore）
+```
 
 ## API
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | /api/state | 学习者状态 + 今日待复习 + 模式 |
+| GET | /api/state | 学习者状态 + 今日待复习 + 模型状态 |
 | GET | /api/days | 行程摘要 |
 | GET | /api/days/:id | 某天完整内容 |
 | POST | /api/days/:id/discover | 对答案 + 点评 |
@@ -100,5 +110,6 @@ data/state.json         # 运行时生成（已 gitignore）
 - **语音是第二阶段**：交互通道以后加；场景、学习者模型、表达本不用动。
 - **单人本地**：数据在 data/state.json，结构带 users 维度，将来换 SQLite/Postgres 不动逻辑；后端接口也能直接套到 harness 上做多用户。
 - 演示模式（无 key）的分数不是真实评估，页面已标注。
-- 环境变量：\`DEEPSEEK_API_KEY\` / \`LLM_API_KEY\`、\`LLM_BASE_URL\`、\`LLM_MODEL\`、\`PORT\`、\`DATA_DIR\`。
-- 开发辅助：\`scripts/check-content.mjs\`（内容校验）、\`scripts/mock-llm.mjs\`（假模型验证 LLM 分支）、\`scripts/shots.cjs\` 与 \`scripts/review-test.cjs\`（Playwright 走查）。
+- 环境变量：DEEPSEEK_API_KEY / LLM_API_KEY、LLM_BASE_URL、LLM_MODEL、PORT、DATA_DIR。
+- 模型来源：界面「模型设置」里的本地 token（存 data/settings.json）或环境变量，二选一或自动；协议支持 OpenAI 兼容与 Anthropic 兼容。
+- 开发辅助：scripts/check-content.mjs（内容校验）、scripts/mock-llm.mjs（假模型，两种协议）、scripts/shots.cjs、scripts/review-test.cjs、scripts/settings-test.cjs（Playwright 走查）。
