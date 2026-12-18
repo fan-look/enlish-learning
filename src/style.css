@@ -333,10 +333,52 @@ h1, h2, h3, p { margin-top: 0; }
 .hist-s { font-family: var(--serif); font-size: 18px; }
 .empty-line { color: var(--muted); font-size: 13.5px; }
 
+
+/* ---------- settings modal ---------- */
+button.mode-chip { cursor: pointer; }
+.modal-back {
+  position: fixed; inset: 0; z-index: 70; background: rgba(5, 6, 10, 0.62);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 56px 18px 30px; overflow: auto;
+}
+.modal {
+  width: 100%; max-width: 600px; background: #151824; border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 22px; padding: 24px 26px; box-shadow: 0 40px 100px rgba(0, 0, 0, 0.55);
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.modal-head h3 { font-family: var(--serif); font-size: 21px; margin: 0; font-weight: 600; }
+.src-opts { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 16px; }
+.src-opt {
+  flex: 1; min-width: 150px; text-align: left; background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px;
+  color: var(--text); cursor: pointer; font-family: inherit;
+}
+.src-opt b { display: block; font-size: 13.5px; }
+.src-opt span { display: block; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.src-opt.on { border-color: var(--amber); background: rgba(255, 194, 75, 0.08); }
+.field { margin-bottom: 12px; }
+.field label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 5px; letter-spacing: 0.04em; }
+.field input, .field select {
+  width: 100%; background: #0f1118; border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px 12px; color: var(--text); font: inherit; font-size: 14px;
+}
+.field input:focus, .field select:focus { outline: none; border-color: rgba(255, 194, 75, 0.5); }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.modal-hint {
+  font-size: 12px; color: var(--muted); line-height: 1.7; background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-top: 14px;
+}
+.modal-msg { font-size: 13px; margin-top: 10px; line-height: 1.5; word-break: break-word; }
+.modal-msg.ok { color: var(--teal); }
+.modal-msg.err { color: #ff9ab8; }
+
+@media (max-width: 760px) {
+  .field-row { grid-template-columns: 1fr; }
+}
+
 @media (max-width: 760px) {
   .wrap { padding: 0 16px; }
   .brand-sub { display: none; }
-  .mode-chip { display: none; }
   .hero { padding-top: 8px; }
   .day-meta { display: none; }
   .day-num { width: 40px; font-size: 28px; }

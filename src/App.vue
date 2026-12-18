@@ -5,6 +5,7 @@ import HomeView from './components/HomeView.vue';
 import LessonView from './components/LessonView.vue';
 import BankView from './components/BankView.vue';
 import ProfileView from './components/ProfileView.vue';
+import SettingsModal from './components/SettingsModal.vue';
 
 const view = ref('home');
 const dayId = ref(null);
@@ -12,6 +13,7 @@ const payload = ref(null);
 const days = ref([]);
 const loading = ref(true);
 const bootErr = ref('');
+const showSettings = ref(false);
 
 const dueCount = computed(() => (payload.value ? payload.value.due.length : 0));
 
@@ -68,9 +70,9 @@ async function exitLesson() {
           </button>
           <button :class="{ active: view === 'profile' }" @click="go('profile')">档案</button>
         </nav>
-        <span v-if="payload" class="mode-chip" :class="{ demo: payload.mode !== 'llm' }">
-          {{ payload.mode === 'llm' ? '模型已连接' : '演示模式' }}
-        </span>
+        <button v-if="payload" type="button" class="mode-chip" :class="{ demo: payload.mode !== 'llm' }" title="点击设置模型来源" @click="showSettings = true">
+          ⚙ {{ payload.mode === 'llm' ? '模型已连接' : '演示模式' }}
+        </button>
       </div>
     </header>
 
@@ -86,5 +88,7 @@ async function exitLesson() {
     </main>
 
     <footer class="foot wrap">本地运行 · 数据保存在 data/state.json · 你的英文只留在这台机器上</footer>
+
+    <SettingsModal v-if="showSettings" :payload="payload" @close="showSettings = false" @updated="onUpdated" />
   </div>
 </template>

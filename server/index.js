@@ -3,7 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { getDay, daySummaries } from './content.js';
-import { chatJSON, llmEnabled, llmModel } from './llm.js';
+import { chatJSON, llmEnabled, llmInfo, readSettings, writeSettings, maskedLocal, localConfig, envConfig } from './llm.js';
 import {
   getState, setState, resetState, todayStr, addDays,
   dueExpressions, applyReview, vocabScore,
@@ -57,7 +57,8 @@ function publicState() {
     due: dueExpressions(s, today).map((e) => ({ id: e.id, en: e.en, zh: e.zh, note: e.note, day: e.day })),
     today,
     mode: llmEnabled() ? 'llm' : 'demo',
-    model: llmEnabled() ? llmModel() : null,
+    llm: llmInfo(),
+    model: llmInfo().model,
   };
 }
 
@@ -322,6 +323,50 @@ app.post('/api/reset', (req, res) => {
   res.json({ state: publicState() });
 });
 
+// ---------- 模型设置（两种来源：本地 token / 项目 key） ----------
+
+function settingsPayload() {
+  const s = readSettings();
+  return {
+    source: s.source,
+    local: maskedLocal(s.local),
+    envAvailable: Boolean(envConfig()),
+    llm: llmInfo(),
+  };
+}
+
+app.get('/api/settings', (req, res) => {
+  res.json(settingsPayload());
+});
+
+app.post('/api/settings', (req, res) => {
+  const body = req.body || {};
+  writeSettings({ source: body.source, local: body.local });
+  res.json({ ...settingsPayload(), state: publicState() });
+});
+
+app.post('/api/settings/test', async (req, res) => {
+  const cur = readSettings();
+  const input = (req.body && req.body.local) || {};
+  const merged = {
+    protocol: input.protocol || cur.local.protocol,
+    baseUrl: input.baseUrl || cur.local.baseUrl,
+    model: input.model || cur.local.model,
+    token: input.token ? String(input.token).trim() : cur.local.token,
+  };
+  const cfg = localConfig({ local: merged });
+  if (!cfg) return res.status(400).json({ ok: false, error: '先把 Base URL、模型名、Token 填完整' });
+  const t0 = Date.now();
+  try {
+    const out = await chatJSON('你是连接测试助手，只输出 JSON。', '只输出 JSON：{"ok":true}', {
+      config: cfg, temperature: 0, timeoutMs: 25000, maxTokens: 256,
+    });
+    res.json({ ok: true, latencyMs: Date.now() - t0, reply: JSON.stringify(out).slice(0, 120) });
+  } catch (e) {
+    res.json({ ok: false, latencyMs: Date.now() - t0, error: String((e && e.message) || e).slice(0, 240) });
+  }
+});
+
 // ---------- 静态资源（build 后） ----------
 
 const dist = path.join(ROOT, 'dist');
@@ -335,5 +380,6 @@ if (fs.existsSync(dist)) {
 
 const PORT = Number(process.env.PORT || 8787);
 app.listen(PORT, () => {
-  console.log('[vegas-english] http://localhost:' + PORT + '  mode=' + (llmEnabled() ? 'llm(' + llmModel() + ')' : 'demo'));
+  const info = llmInfo();
+  console.log('[vegas-english] http://localhost:' + PORT + '  mode=' + (info.enabled ? 'llm(' + info.source + ':' + info.model + ')' : 'demo'));
 });

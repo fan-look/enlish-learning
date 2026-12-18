@@ -24,3 +24,6 @@ export const grade = (id, text) => req('POST', '/api/days/' + id + '/grade', { t
 export const complete = (id) => req('POST', '/api/days/' + id + '/complete', {});
 export const review = (results) => req('POST', '/api/review/submit', { results });
 export const reset = () => req('POST', '/api/reset', {});
+export const settings = () => req('GET', '/api/settings');
+export const saveSettings = (body) => req('POST', '/api/settings', body);
+export const testSettings = (body) => req('POST', '/api/settings/test', body);

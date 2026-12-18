@@ -91,6 +91,9 @@ data/state.json         # 运行时生成（已 gitignore）
 | POST | /api/days/:id/complete | 完成今日 |
 | POST | /api/review/submit | 提交复习结果、推进 SRS |
 | POST | /api/reset | 清空本地状态 |
+| GET | /api/settings | 当前模型来源（token 打码）与环境变量是否可用 |
+| POST | /api/settings | 保存来源与本地 token 配置（立即生效） |
+| POST | /api/settings/test | 用表单里的配置试连一次模型 |
 
 ## 边界与后续
 
