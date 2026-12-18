@@ -1,8 +1,16 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import * as api from '../api.js';
 
 const props = defineProps({ material: { type: Object, required: true } });
 const active = ref(null);
+const addState = ref('idle'); // idle | saving | done
+const addErr = ref('');
+
+watch(active, () => {
+  addState.value = 'idle';
+  addErr.value = '';
+});
 
 const keys = computed(() => Object.keys(props.material.glosses || {}).sort((a, b) => b.length - a.length));
 const keyMap = computed(() => {
@@ -30,6 +38,24 @@ function segs(src) {
 const kind = computed(() => props.material.kind || 'paper');
 const titleSegs = computed(() => segs(props.material.title || ''));
 const bodySegs = computed(() => segs(props.material.body || ''));
+
+async function addToWordbook() {
+  if (!active.value) return;
+  if (addState.value === 'saving' || addState.value === 'done') return;
+  addState.value = 'saving';
+  addErr.value = '';
+  try {
+    await api.addWord({
+      word: active.value,
+      zh: props.material.glosses[active.value] || '',
+      source: 'material',
+    });
+    addState.value = 'done';
+  } catch (e) {
+    addState.value = 'idle';
+    addErr.value = e.message || '加入失败';
+  }
+}
 </script>
 
 <template>
@@ -57,7 +83,13 @@ const bodySegs = computed(() => segs(props.material.body || ''));
       <div class="gloss-card">
         <div class="gloss-word">{{ active }}</div>
         <div class="gloss-zh">{{ material.glosses[active] }}</div>
-        <button class="btn btn-primary btn-sm" @click="active = null">知道了</button>
+        <div v-if="addErr" class="err-line" style="margin: 0 0 10px">{{ addErr }}</div>
+        <div class="row-actions" style="margin-top: 0">
+          <button class="btn btn-primary btn-sm" :disabled="addState === 'saving' || addState === 'done'" @click="addToWordbook">
+            {{ addState === 'done' ? '✓ 已加入单词本' : addState === 'saving' ? '加入中…' : '＋ 加入单词本' }}
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="active = null">知道了</button>
+        </div>
       </div>
     </div>
   </div>

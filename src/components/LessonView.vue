@@ -4,7 +4,7 @@ import * as api from '../api.js';
 import MaterialCard from './MaterialCard.vue';
 import { TAG_LABELS, TYPE_LABELS, VERDICT_LABELS, pad2 } from '../labels.js';
 
-const props = defineProps({ dayId: [Number, String], payload: Object });
+const props = defineProps({ dayId: [Number, String], scenarioId: [Number, String], payload: Object });
 const emit = defineEmits(['exit', 'updated']);
 
 const day = ref(null);
@@ -62,7 +62,7 @@ watch(step, () => {
 
 onMounted(async () => {
   try {
-    const res = await api.day(props.dayId);
+    const res = await api.day(props.dayId, props.scenarioId);
     day.value = res.day;
     due.value = (props.payload && props.payload.due ? props.payload.due : []).slice(0, 6);
     answers.value = res.day.discover.prompts.map(() => '');
@@ -155,7 +155,7 @@ async function reveal(i) {
     dLoading.value = true;
     dErr.value = '';
     try {
-      discoverResp.value = await api.discover(props.dayId, answers.value);
+      discoverResp.value = await api.discover(props.dayId, answers.value, props.scenarioId);
     } catch (e) {
       dErr.value = e.message || '对答案失败，请重试';
       dLoading.value = false;
@@ -173,7 +173,7 @@ async function submitWriting() {
   grading.value = true;
   wErr.value = '';
   try {
-    const res = await api.grade(props.dayId, text.value);
+    const res = await api.grade(props.dayId, text.value, props.scenarioId);
     feedback.value = res.feedback;
     emit('updated', res.state);
     step.value = 'feedback';
@@ -191,7 +191,7 @@ function backToWrite() {
 
 async function finishDay() {
   try {
-    const res = await api.complete(props.dayId);
+    const res = await api.complete(props.dayId, props.scenarioId);
     emit('updated', res.state);
   } catch (e) { /* 已完成后重复点击，不阻断 */ }
   emit('exit');
@@ -201,7 +201,7 @@ async function finishDay() {
 <template>
   <div>
     <div class="lesson-top">
-      <button class="back" @click="emit('exit')">← 行程</button>
+      <button class="back" @click="emit('exit')">← 返回场景</button>
       <div v-if="day" class="lesson-kicker">DAY {{ pad2(day.id) }} · {{ day.tag }} · {{ day.title }}</div>
       <div v-if="day" class="stepper">
         <span v-for="(s, i) in steps" :key="s.key" class="step-pill" :class="pillClass(i)">
@@ -349,7 +349,7 @@ async function finishDay() {
         </div>
 
         <div class="row-actions">
-          <button class="btn btn-primary" @click="finishDay">完成今日，回行程</button>
+          <button class="btn btn-primary" @click="finishDay">完成今日，返回场景</button>
           <button class="btn btn-ghost" @click="backToWrite">再改一版</button>
         </div>
       </section>

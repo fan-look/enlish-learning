@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "lingoscene": {
+      "command": "node",
+      "args": [
+        "D:/0bingotech/Enlish-learning/integrations/mcp-server.mjs"
+      ],
+      "env": {
+        "LINGOSCENE_URL": "http://localhost:8787",
+        "LINGOSCENE_PROJECT_KEY": "pk_把你的项目key填这里"
+      }
+    }
+  }
+}

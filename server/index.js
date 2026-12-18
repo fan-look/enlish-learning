@@ -2,17 +2,43 @@ import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { getDay, daySummaries } from './content.js';
+import {
+  getScenario, listScenarioSummaries, resolveRequestedScenario, daySummariesOf, normalizeCustomScenario, ScenarioError,
+} from './scenarios.js';
 import { chatJSON, llmEnabled, llmInfo, readSettings, writeSettings, maskedLocal, localConfig, envConfig } from './llm.js';
 import {
   getState, setState, resetState, todayStr, addDays,
-  dueExpressions, applyReview, vocabScore,
+  dueExpressions, applyReview, vocabScore, normalizeState, applyWordReview,
 } from './store.js';
+import { placementQuestions, scorePlacement, LEVEL_INFO } from './placement.js';
+import { WORD_BANK, makeWordId, initialWordEntry, buildWordsPayload, dailyNewTarget } from './wordbank.js';
+import * as auth from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
 const app = express();
-app.use(express.json({ limit: '200kb' }));
+app.use(express.json({ limit: '1mb' }));
+
+// ---------- 账号 / 凭据解析 ----------
+// Authorization: Bearer <会话 token | 项目 key>；没有凭据时落到本地匿名用户 'local'
+app.use((req, res, next) => {
+  const h = String(req.headers.authorization || '');
+  const token = h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : '';
+  req.authToken = token || null;
+  req.user = token ? auth.userByToken(token) : null;
+  req.userId = req.user ? req.user.id : 'local';
+  next();
+});
+
+function requireUser(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'unauthorized', message: '请先登录，或在 Authorization 头里带上项目 key' });
+  next();
+}
+
+function authError(res, e) {
+  const status = e && e.status ? e.status : 400;
+  return res.status(status).json({ error: (e && e.code) || 'auth_error', message: (e && e.message) || '操作失败' });
+}
 
 // ---------- 工具 ----------
 
@@ -49,23 +75,30 @@ function localVerdict(answer, prompt) {
 
 // ---------- 状态 ----------
 
-function publicState() {
-  const s = getState();
+function publicState(uid = 'local') {
+  const s = getState(uid);
   const today = todayStr();
+  const wp = buildWordsPayload(s, today);
   return {
     state: s,
-    due: dueExpressions(s, today).map((e) => ({ id: e.id, en: e.en, zh: e.zh, note: e.note, day: e.day })),
+    due: dueExpressions(s, today).map((e) => ({ id: e.id, en: e.en, zh: e.zh, note: e.note, day: e.day, scenarioId: e.scenarioId || 'vegas' })),
+    scenarios: listScenarioSummaries(s),
+    activeScenario: s.activeScenario || 'vegas',
     today,
     mode: llmEnabled() ? 'llm' : 'demo',
     llm: llmInfo(),
     model: llmInfo().model,
+    wordsSummary: {
+      total: wp.stats.total, due: wp.stats.due, mastered: wp.stats.mastered,
+      learnedToday: wp.plan.learnedToday, dailyNew: wp.plan.dailyNew, remainingToday: wp.plan.remainingToday,
+    },
   };
 }
 
 // ---------- 批改 ----------
 
 const GRADE_SYSTEM = [
-  '你是一位英语写作教练，专教中国学习者在“出国旅行与生活”场景下真正用得上的英文。',
+  '你是一位英语写作教练，专教中国学习者在各种真实场景（旅行、职场、日常生活等）里真正用得上的英文。',
   '你批改的是任务型短写作（邮件、短信、留言）。原则：',
   '1) 只挑最重要的 1–3 条来改，别把每处小毛病都拎出来；没有明显问题就少给或不给。',
   '2) 区分三类：grammar（语法错）、tone（语气/得体度）、word_choice（用词/搭配）。',
@@ -78,8 +111,9 @@ const GRADE_SYSTEM = [
   '评分参考：accuracy 看语法准确度；range 看词汇与句式丰富度；tone 看礼貌与正式度是否贴合场景。A2 约 30–50 分，B1 约 50–70，B2 约 70–85。',
 ].join('\n');
 
-function buildGradeUser(day, text) {
+function buildGradeUser(scenario, day, text) {
   const lines = [];
+  lines.push('学习场景：' + scenario.title + (scenario.tag ? '（' + scenario.tag + '）' : ''));
   lines.push('场景：Day ' + day.id + '「' + day.title + '」— ' + day.subtitle);
   lines.push('写作任务：' + day.write.brief);
   lines.push('要点：' + day.write.checklist.join('；'));
@@ -165,10 +199,10 @@ function fallbackFeedback(day, text, reason) {
   };
 }
 
-async function gradeWriting(day, text) {
+async function gradeWriting(scenario, day, text) {
   if (!llmEnabled()) return fallbackFeedback(day, text, 'no_key');
   try {
-    const raw = await chatJSON(GRADE_SYSTEM, buildGradeUser(day, text), { temperature: 0.25 });
+    const raw = await chatJSON(GRADE_SYSTEM, buildGradeUser(scenario, day, text), { temperature: 0.25 });
     return normalizeFeedback(raw);
   } catch (e) {
     console.error('[grade] llm failed:', e.message);
@@ -178,9 +212,10 @@ async function gradeWriting(day, text) {
 
 // ---------- 学习模型 ----------
 
-function applyGrade(state, day, text, feedback) {
+function applyGrade(state, scenario, day, text, feedback) {
   const today = todayStr();
-  state.days[day.id] = {
+  const key = scenario.id + ':' + day.id;
+  state.days[key] = {
     status: 'graded',
     writing: text,
     feedback,
@@ -190,10 +225,10 @@ function applyGrade(state, day, text, feedback) {
 
   const have = new Set(state.expressions.map((e) => e.id));
   day.takeaway.forEach((t, i) => {
-    const id = 'd' + day.id + '-' + (i + 1);
+    const id = scenario.id + ':d' + day.id + '-' + (i + 1);
     if (have.has(id)) return;
     state.expressions.push({
-      id, day: day.id, en: t.en, zh: t.zh, note: t.note,
+      id, scenarioId: scenario.id, day: day.id, en: t.en, zh: t.zh, note: t.note,
       stage: 1, due: addDays(today, 1), createdAt: new Date().toISOString(),
       misses: 0, lastReviewedAt: null,
     });
@@ -213,7 +248,7 @@ function applyGrade(state, day, text, feedback) {
   state.cefr.level = lv;
   state.cefr.score = sc;
   state.cefr.history = (state.cefr.history || []).slice(-29);
-  state.cefr.history.push({ date: today, level: lv, score: sc, dayId: day.id });
+  state.cefr.history.push({ date: today, level: lv, score: sc, dayId: day.id, scenarioId: scenario.id });
 
   for (const it of feedback.items) {
     const tag = it.tag || 'other';
@@ -225,18 +260,120 @@ function applyGrade(state, day, text, feedback) {
 // ---------- 路由 ----------
 
 app.get('/api/state', (req, res) => {
-  res.json(publicState());
+  res.json(publicState(req.userId));
 });
 
+// ---------- 场景 ----------
+
+// 从 ?scenario= / body.scenario / body.scenarioId 解析场景；没传时用当前激活场景
+function scenarioContext(req) {
+  const st = getState(req.userId);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const raw = body.scenario !== undefined ? body.scenario : (body.scenarioId !== undefined ? body.scenarioId : undefined);
+  const requested = raw !== undefined ? raw : (req.query.scenario !== undefined ? req.query.scenario : req.query.scenarioId);
+  const picked = resolveRequestedScenario(st, requested);
+  return { st, scenario: picked.scenario, notFound: picked.notFound };
+}
+
+function pickDay(scenario, id) {
+  if (!scenario) return null;
+  return scenario.days.find((d) => String(d.id) === String(id)) || null;
+}
+
+app.get('/api/scenarios', (req, res) => {
+  const st = getState(req.userId);
+  res.json({ scenarios: listScenarioSummaries(st), activeScenario: st.activeScenario || 'vegas' });
+});
+
+app.post('/api/scenarios/active', (req, res) => {
+  const id = String((req.body && req.body.id) || '').trim();
+  const st = getState(req.userId);
+  const sc = getScenario(st, id);
+  if (!sc) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景：' + id });
+  st.activeScenario = sc.id;
+  setState(st, req.userId);
+  res.json({ ok: true, activeScenario: sc.id, state: publicState(req.userId) });
+});
+
+app.get('/api/scenarios/:id', (req, res) => {
+  const st = getState(req.userId);
+  const sc = getScenario(st, req.params.id);
+  if (!sc) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景' });
+  res.json({ scenario: { ...sc, source: sc.source || 'builtin' } });
+});
+
+// 通过 Skill / MCP / 脚本添加自定义场景（需要登录会话或项目 key）
+app.post('/api/scenarios', requireUser, (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const raw = body.scenario && typeof body.scenario === 'object' ? body.scenario : body;
+    const normalized = normalizeCustomScenario(raw);
+    const st = getState(req.userId);
+    const list = Array.isArray(st.customScenarios) ? st.customScenarios.slice() : [];
+    const idx = list.findIndex((s) => s && s.id === normalized.id);
+    const created = idx < 0;
+    if (created) list.push(normalized);
+    else list[idx] = normalized;
+    st.customScenarios = list;
+    if (body.activate === true) st.activeScenario = normalized.id;
+    setState(st, req.userId);
+    const next = getState(req.userId);
+    const summary = listScenarioSummaries(next).find((s) => s.id === normalized.id) || null;
+    res.json({ ok: true, created, scenario: summary, state: publicState(req.userId) });
+  } catch (e) {
+    if (e instanceof ScenarioError || (e && e.status)) {
+      return res.status(e.status || 400).json({ error: e.code || 'bad_scenario', message: e.message });
+    }
+    console.error('[scenarios] add failed:', e);
+    res.status(500).json({ error: 'server_error', message: '保存场景失败' });
+  }
+});
+
+app.delete('/api/scenarios/:id', requireUser, (req, res) => {
+  const id = String(req.params.id || '');
+  const st = getState(req.userId);
+  const existing = getScenario(st, id);
+  if (existing && existing.source === 'builtin') {
+    return res.status(400).json({ error: 'builtin_scenario', message: '内置场景不能删除' });
+  }
+  const before = (st.customScenarios || []).length;
+  st.customScenarios = (st.customScenarios || []).filter((s) => s && s.id !== id);
+  if (st.customScenarios.length === before) {
+    return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个自定义场景' });
+  }
+  const prefix = id + ':';
+  for (const k of Object.keys(st.days)) if (k.startsWith(prefix)) delete st.days[k];
+  st.expressions = (st.expressions || []).filter((e) => (e.scenarioId || 'vegas') !== id);
+  if (st.activeScenario === id) st.activeScenario = 'vegas';
+  setState(st, req.userId);
+  res.json({ ok: true, removed: true, state: publicState(req.userId) });
+});
+
+// ---------- 每日内容（按场景） ----------
+
 app.get('/api/days', (req, res) => {
-  res.json({ days: daySummaries() });
+  const { scenario, notFound } = scenarioContext(req);
+  if (notFound || !scenario) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景' });
+  res.json({
+    scenarioId: scenario.id,
+    scenario: {
+      id: scenario.id, title: scenario.title, short: scenario.short,
+      tag: scenario.tag, level: scenario.level, subtitle: scenario.subtitle,
+    },
+    days: daySummariesOf(scenario),
+  });
 });
 
 app.get('/api/days/:id', (req, res) => {
-  const day = getDay(req.params.id);
+  const { st, scenario, notFound } = scenarioContext(req);
+  if (notFound || !scenario) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景' });
+  const day = pickDay(scenario, req.params.id);
   if (!day) return res.status(404).json({ error: 'no_such_day' });
-  const st = getState();
-  res.json({ day, progress: st.days[day.id] || null });
+  res.json({
+    day,
+    progress: st.days[scenario.id + ':' + day.id] || null,
+    scenario: { id: scenario.id, title: scenario.title },
+  });
 });
 
 const DISCOVER_SYSTEM = [
@@ -246,7 +383,9 @@ const DISCOVER_SYSTEM = [
 ].join('\n');
 
 app.post('/api/days/:id/discover', async (req, res) => {
-  const day = getDay(req.params.id);
+  const { scenario, notFound } = scenarioContext(req);
+  if (notFound || !scenario) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景' });
+  const day = pickDay(scenario, req.params.id);
   if (!day) return res.status(404).json({ error: 'no_such_day' });
   const answers = Array.isArray(req.body && req.body.answers) ? req.body.answers.map((a) => String(a == null ? '' : a)) : [];
   const items = day.discover.prompts.map((p) => ({ native: p.native, note: p.note, verdict: null, comment: null }));
@@ -285,42 +424,45 @@ app.post('/api/days/:id/discover', async (req, res) => {
 });
 
 app.post('/api/days/:id/grade', async (req, res) => {
-  const day = getDay(req.params.id);
+  const { st, scenario, notFound } = scenarioContext(req);
+  if (notFound || !scenario) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景' });
+  const day = pickDay(scenario, req.params.id);
   if (!day) return res.status(404).json({ error: 'no_such_day' });
   const text = String((req.body && req.body.text) || '').trim();
   if (countWords(text) < 8) return res.status(400).json({ error: 'too_short', message: '至少写一两句话再交。' });
   if (text.length > 4000) return res.status(400).json({ error: 'too_long' });
 
-  const feedback = await gradeWriting(day, text);
-  const state = applyGrade(getState(), day, text, feedback);
-  setState(state);
-  res.json({ feedback, day: day.id, state: publicState() });
+  const feedback = await gradeWriting(scenario, day, text);
+  const state = applyGrade(st, scenario, day, text, feedback);
+  setState(state, req.userId);
+  res.json({ feedback, day: day.id, scenarioId: scenario.id, state: publicState(req.userId) });
 });
 
 app.post('/api/days/:id/complete', (req, res) => {
-  const day = getDay(req.params.id);
+  const { st, scenario, notFound } = scenarioContext(req);
+  if (notFound || !scenario) return res.status(404).json({ error: 'no_such_scenario', message: '找不到这个场景' });
+  const day = pickDay(scenario, req.params.id);
   if (!day) return res.status(404).json({ error: 'no_such_day' });
-  const state = getState();
-  const rec = state.days[day.id];
+  const rec = st.days[scenario.id + ':' + day.id];
   if (!rec || rec.status !== 'graded') return res.status(400).json({ error: 'not_graded' });
   rec.status = 'done';
   rec.completedAt = new Date().toISOString();
-  setState(state);
-  res.json({ state: publicState() });
+  setState(st, req.userId);
+  res.json({ state: publicState(req.userId) });
 });
 
 app.post('/api/review/submit', (req, res) => {
   const results = Array.isArray(req.body && req.body.results)
     ? req.body.results.filter((r) => r && typeof r.id === 'string').map((r) => ({ id: r.id, correct: Boolean(r.correct) }))
     : [];
-  const state = applyReview(getState(), results);
-  setState(state);
-  res.json({ state: publicState() });
+  const state = applyReview(getState(req.userId), results);
+  setState(state, req.userId);
+  res.json({ state: publicState(req.userId) });
 });
 
 app.post('/api/reset', (req, res) => {
-  resetState();
-  res.json({ state: publicState() });
+  resetState(req.userId);
+  res.json({ state: publicState(req.userId) });
 });
 
 // ---------- 模型设置（两种来源：本地 token / 项目 key） ----------
@@ -342,7 +484,7 @@ app.get('/api/settings', (req, res) => {
 app.post('/api/settings', (req, res) => {
   const body = req.body || {};
   writeSettings({ source: body.source, local: body.local });
-  res.json({ ...settingsPayload(), state: publicState() });
+  res.json({ ...settingsPayload(), state: publicState(req.userId) });
 });
 
 app.post('/api/settings/test', async (req, res) => {
@@ -367,6 +509,170 @@ app.post('/api/settings/test', async (req, res) => {
   }
 });
 
+// ---------- 定级测评（2 分钟） ----------
+
+app.get('/api/placement', (req, res) => {
+  const st = getState(req.userId);
+  res.json({ questions: placementQuestions(), placement: st.placement || null, levelInfo: LEVEL_INFO });
+});
+
+app.post('/api/placement/submit', (req, res) => {
+  const answers = Array.isArray(req.body && req.body.answers) ? req.body.answers : [];
+  const total = placementQuestions().length;
+  if (answers.filter((x) => Number.isInteger(x)).length < total) {
+    return res.status(400).json({ error: 'incomplete', message: '还有题目没答，答完再提交' });
+  }
+  const result = scorePlacement(answers);
+  const st = getState(req.userId);
+  st.placement = {
+    done: true, level: result.level, score: result.score, correct: result.correct, total: result.total,
+    tiers: result.tiers, takenAt: new Date().toISOString(),
+  };
+  st.cefr.level = result.level;
+  st.cefr.score = result.score;
+  st.cefr.history = (st.cefr.history || []).slice(-29);
+  st.cefr.history.push({ date: todayStr(), level: result.level, score: result.score, source: 'placement' });
+  setState(st, req.userId);
+  res.json({ result, state: publicState(req.userId) });
+});
+
+// ---------- 单词本 ----------
+
+app.get('/api/words', (req, res) => {
+  res.json(buildWordsPayload(getState(req.userId), todayStr()));
+});
+
+app.post('/api/words/add', (req, res) => {
+  const b = req.body || {};
+  const raw = String(b.word || '').trim().slice(0, 80);
+  if (!raw) return res.status(400).json({ error: 'word_required', message: '缺少要加入的单词' });
+  const key = raw.toLowerCase().replace(/\s+/g, ' ');
+  const st = getState(req.userId);
+  const existing = (st.words || []).find((w) => String(w.word || '').toLowerCase().replace(/\s+/g, ' ') === key);
+  if (existing) return res.json({ added: false, existing: true, word: existing, payload: buildWordsPayload(st, todayStr()) });
+  const bank = WORD_BANK.find((w) => w.word.toLowerCase() === key) || null;
+  const entry = initialWordEntry(raw, {
+    bank, zh: b.zh, phonetic: b.phonetic, example: b.example, level: b.level, source: b.source || 'manual',
+  });
+  entry.id = makeWordId(bank ? bank.word : raw);
+  st.words.push(entry);
+  setState(st, req.userId);
+  res.json({ added: true, word: entry, payload: buildWordsPayload(st, todayStr()) });
+});
+
+app.post('/api/words/remove', (req, res) => {
+  const id = String((req.body && req.body.id) || '');
+  const st = getState(req.userId);
+  const before = st.words.length;
+  st.words = st.words.filter((w) => w.id !== id);
+  if (st.words.length !== before) setState(st, req.userId);
+  res.json({ removed: st.words.length !== before, payload: buildWordsPayload(st, todayStr()), state: publicState(req.userId) });
+});
+
+app.post('/api/words/learn', (req, res) => {
+  const raw = Array.isArray(req.body && req.body.results) ? req.body.results : [];
+  const st = getState(req.userId);
+  const today = todayStr();
+  const level = (st.placement && st.placement.level) || (st.cefr && st.cefr.level) || 'B1';
+  const dailyNew = dailyNewTarget(level);
+  const learned = st.wordDaily && st.wordDaily.date === today ? Number(st.wordDaily.count) || 0 : 0;
+  let remaining = Math.max(0, dailyNew - learned);
+  const have = new Set((st.words || []).map((w) => String(w.word || '').toLowerCase()));
+  let added = 0;
+  for (const r of raw) {
+    if (remaining <= 0) break;
+    const bank = WORD_BANK.find((w) => w.word === String((r && r.word) || ''));
+    if (!bank || have.has(bank.word.toLowerCase())) continue;
+    st.words.push(initialWordEntry(bank.word, { bank, source: 'wordlist', known: Boolean(r.known) }));
+    have.add(bank.word.toLowerCase());
+    added += 1;
+    remaining -= 1;
+  }
+  st.wordDaily = { date: today, count: learned + added };
+  if (added) setState(st, req.userId);
+  res.json({ added, payload: buildWordsPayload(st, todayStr()), state: publicState(req.userId) });
+});
+
+app.post('/api/words/review', (req, res) => {
+  const results = Array.isArray(req.body && req.body.results)
+    ? req.body.results.filter((r) => r && typeof r.id === 'string').map((r) => ({ id: r.id, correct: Boolean(r.correct) }))
+    : [];
+  const st = applyWordReview(getState(req.userId), results);
+  setState(st, req.userId);
+  res.json({ payload: buildWordsPayload(st, todayStr()), state: publicState(req.userId) });
+});
+
+// ---------- 账号：注册 / 登录 / 项目 key ----------
+
+app.post('/api/auth/register', (req, res) => {
+  try {
+    const b = req.body || {};
+    const out = auth.registerUser(b.username, b.password);
+    res.json({ token: out.token, user: out.user, state: publicState(out.user.id) });
+  } catch (e) { authError(res, e); }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const b = req.body || {};
+    const out = auth.loginUser(b.username, b.password);
+    res.json({ token: out.token, user: out.user, state: publicState(out.user.id) });
+  } catch (e) { authError(res, e); }
+});
+
+app.post('/api/auth/key', (req, res) => {
+  try {
+    const b = req.body || {};
+    const out = auth.loginWithKey(b.key);
+    res.json({ token: out.token, user: out.user, state: publicState(out.user.id) });
+  } catch (e) { authError(res, e); }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (req.authToken) auth.logoutToken(req.authToken);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  res.json({ user: req.user ? auth.publicUser(req.user) : null });
+});
+
+app.post('/api/auth/rotate-key', requireUser, (req, res) => {
+  try {
+    const u = auth.rotateProjectKey(req.user.id);
+    res.json({ user: auth.publicUser(u) });
+  } catch (e) { authError(res, e); }
+});
+
+// ---------- 数据同步 API（可用项目 key 调用，类似 skill / MCP 的关联方式） ----------
+
+app.get('/api/sync/pull', requireUser, (req, res) => {
+  res.json({ user: { id: req.user.id, username: req.user.username }, exportedAt: new Date().toISOString(), state: getState(req.user.id) });
+});
+
+app.post('/api/sync/push', requireUser, (req, res) => {
+  const body = req.body || {};
+  const incoming = body.state && typeof body.state === 'object' && !Array.isArray(body.state) ? body.state : null;
+  if (!incoming) {
+    return res.status(400).json({ error: 'state_required', message: '请求体需要 {"state": {...}}，可先 GET /api/sync/pull 拿到当前数据再修改推送' });
+  }
+  if (!incoming.days || typeof incoming.days !== 'object' || Array.isArray(incoming.days)) {
+    return res.status(400).json({ error: 'bad_state', message: 'state 结构不像本应用的数据（缺少 days 对象）' });
+  }
+  const allowed = ['version', 'createdAt', 'cefr', 'skills', 'errorTags', 'days', 'expressions', 'reviews', 'placement', 'words', 'wordReviews', 'wordDaily', 'activeScenario', 'customScenarios'];
+  const clean = {};
+  for (const k of allowed) if (incoming[k] !== undefined) clean[k] = incoming[k];
+  setState(clean, req.user.id);
+  res.json({ ok: true, user: { id: req.user.id, username: req.user.username }, state: publicState(req.user.id) });
+});
+
+// 把本地未登录（匿名）的进度复制到当前登录账号（界面里的“推送本地进度到账号”）
+app.post('/api/sync/push-local', requireUser, (req, res) => {
+  const local = JSON.parse(JSON.stringify(getState('local')));
+  setState(local, req.user.id);
+  res.json({ ok: true, state: publicState(req.user.id) });
+});
+
 // ---------- 静态资源（build 后） ----------
 
 const dist = path.join(ROOT, 'dist');
@@ -381,5 +687,5 @@ if (fs.existsSync(dist)) {
 const PORT = Number(process.env.PORT || 8787);
 app.listen(PORT, () => {
   const info = llmInfo();
-  console.log('[vegas-english] http://localhost:' + PORT + '  mode=' + (info.enabled ? 'llm(' + info.source + ':' + info.model + ')' : 'demo'));
+  console.log('[lingoscene] http://localhost:' + PORT + '  mode=' + (info.enabled ? 'llm(' + info.source + ':' + info.model + ')' : 'demo'));
 });
